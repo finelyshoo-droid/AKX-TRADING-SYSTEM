@@ -1,0 +1,807 @@
+//@version=6
+indicator("AKX GOLD M15 v9.5.6 — CLEAN FUSION COMPACT • DUAL ENGINE AUDITED", overlay=true, max_boxes_count=8, max_labels_count=30, max_lines_count=12, max_bars_back=500)
+
+// AKX rule-based liquidity and confirmation system.
+// Projected KHR/KBL zones are anticipatory areas, not price predictions.
+// Signals are confirmed at candle close. This is an INDICATOR, not an order-execution strategy.
+// v9.5.6 audit revision: persistent Asia-raid context, explicit full-fill FVG invalidation,
+// confirmed-bar FVG lifecycle, risk-label display consistency, and defensive state resets.
+
+// ─────────────────────────────────────────────────────────────────────────────
+// INPUTS
+// ─────────────────────────────────────────────────────────────────────────────
+string G_LIQ = "01 LIQUIDITY BRAIN"
+string G_RISK = "02 CONFIRMATION / RISK"
+string G_FILTER = "03 FILTERS"
+string G_DISPLAY = "04 DISPLAY"
+
+int piv = input.int(3, "Pivot strength", minval=2, maxval=10, group=G_LIQ)
+int life = input.int(150, "Pool scan / expiry bars", minval=20, maxval=150, group=G_LIQ)
+int waitBars = input.int(10, "Bars allowed after sweep", minval=2, maxval=30, group=G_LIQ)
+int fvgLife = input.int(20, "FVG lifetime", minval=3, maxval=100, group=G_LIQ)
+float eqTol = input.float(0.30, "Equal high/low tolerance (ATR)", minval=0.05, maxval=2.0, step=0.05, group=G_LIQ)
+float zoneOff = input.float(0.30, "Predictive zone offset (ATR)", minval=0.05, maxval=2.0, step=0.05, group=G_LIQ)
+float zoneW = input.float(0.30, "Predictive zone width (ATR)", minval=0.05, maxval=2.0, step=0.05, group=G_LIQ)
+float roundStep = input.float(50.0, "Round-number step", minval=1.0, maxval=1000.0, step=1.0, group=G_LIQ)
+float minGap = input.float(0.05, "Minimum FVG size (ATR)", minval=0.0, maxval=1.0, step=0.05, group=G_LIQ)
+string fvgFillMode = input.string("Wick reaches far boundary", "FVG full-fill invalidation", options=["Wick reaches far boundary", "Close beyond far boundary"], group=G_LIQ, tooltip="A bullish FVG is fully filled when price reaches its lower boundary; a bearish FVG is fully filled when price reaches its upper boundary. Select close-through for a less sensitive alternative.")
+
+int minScore = input.int(80, "Trend engine minimum score / 100", minval=50, maxval=100, group=G_RISK)
+float wickRatio = input.float(1.5, "Rejection wick / body", minval=0.5, maxval=5.0, step=0.1, group=G_RISK)
+float slBuf = input.float(0.20, "Stop buffer (ATR)", minval=0.05, maxval=2.0, step=0.05, group=G_RISK)
+float targetRR = input.float(2.0, "Fallback target RR", minval=1.0, maxval=5.0, step=0.25, group=G_RISK)
+float minRR = input.float(1.5, "Minimum RR", minval=0.5, maxval=5.0, step=0.25, group=G_RISK)
+float maxStop = input.float(0.0, "Maximum stop distance in price units; 0 = OFF", minval=0.0, maxval=1000.0, step=0.5, group=G_RISK, tooltip="This is an absolute chart-price distance, not points, pips, or ATR multiples. Confirm the symbol's price scale before enabling.")
+bool useCountertrend = input.bool(true, "Enable separately filtered countertrend engine", group=G_RISK)
+int ctMinScore = input.int(88, "Countertrend minimum score / 100", minval=60, maxval=100, group=G_RISK)
+bool ctRequireVol = input.bool(true, "Countertrend requires strong volume", group=G_RISK)
+
+bool useSession = input.bool(true, "UTC session 07:00–22:00", group=G_FILTER)
+bool useVol = input.bool(true, "Trend engine volume confirmation", group=G_FILTER)
+bool newsOn = input.bool(false, "Manual news block ON", group=G_FILTER)
+string dxy = input.string("OFF", "Manual DXY", options=["OFF", "UP - Block LONG", "DOWN - Block SHORT"], group=G_FILTER)
+string news = input.string("OFF", "Manual event", options=["OFF", "FOMC", "CPI", "NFP", "PPI", "PCE", "GDP", "ISM / PMI", "RETAIL SALES", "FED SPEAKER", "OTHER HIGH IMPACT"], group=G_FILTER)
+int newsStart = input.time(timestamp("01 Jan 2026 00:00 +0800"), "News start", group=G_FILTER)
+int newsEnd = input.time(timestamp("01 Jan 2026 00:01 +0800"), "News end", group=G_FILTER)
+
+bool showZones = input.bool(true, "Show KHR / KBL", group=G_DISPLAY)
+bool showFVG = input.bool(true, "Show latest FVGs", group=G_DISPLAY)
+bool showEMA = input.bool(false, "Show EMA 25 / 50", group=G_DISPLAY)
+bool showPool = input.bool(false, "Show EQLH / EQLL levels", group=G_DISPLAY)
+bool showStruct = input.bool(false, "Show BOS / CHOCH labels", group=G_DISPLAY)
+bool showRisk = input.bool(true, "Show latest Entry / SL / TP", group=G_DISPLAY)
+bool showDash = input.bool(true, "Show dashboard", group=G_DISPLAY)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// MARKET CONTEXT / CHART GUARD
+// ─────────────────────────────────────────────────────────────────────────────
+float atr = ta.atr(14)
+float e25 = ta.ema(close, 25)
+float e50 = ta.ema(close, 50)
+float vma = ta.sma(volume, 20)
+float rangeMid = (ta.highest(high, 50) + ta.lowest(low, 50)) * 0.5
+
+bool bull = e25 > e50
+bool bear = e25 < e50
+bool discount = close < rangeMid
+bool premium = close > rangeMid
+bool volAvail = not na(volume) and not na(vma) and vma > 0
+bool volStrong = volAvail and volume > vma
+// Deliberate fallback: when volume is unavailable, trend volume filter does not block.
+bool volOK = not useVol or not volAvail or volume > vma * 0.70
+bool ctVolOK = not ctRequireVol or volStrong
+
+bool gold = syminfo.basecurrency == "XAU" or str.contains(str.upper(syminfo.ticker), "XAU") or str.contains(str.upper(syminfo.ticker), "GOLD")
+bool chartOK = timeframe.isminutes and timeframe.multiplier == 15 and gold
+int hr = hour(time, "UTC")
+int dayUTC = time("D", "0000-2359:1234567", "UTC")
+bool newDay = not na(dayUTC) and (na(dayUTC[1]) or dayUTC != dayUTC[1])
+bool sessionOK = not useSession or (hr >= 7 and hr < 22)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ASIA RANGE / UTC-DAY VWAP PROXY
+// CFD volume can be tick volume. VWAP below is a custom UTC-day HLC3-volume proxy.
+// Asia raid timestamps persist only for the current UTC day; each setup snapshots
+// a recent raid and can also capture a raid that occurs while that setup is pending.
+// ─────────────────────────────────────────────────────────────────────────────
+var float asiaH = na
+var float asiaL = na
+var float pv = 0.0
+var float vv = 0.0
+var bool asiaDone = false
+var int asiaHighRaidAt = na
+var int asiaLowRaidAt = na
+
+if newDay
+    asiaH := na
+    asiaL := na
+    asiaDone := false
+    pv := 0.0
+    vv := 0.0
+    asiaHighRaidAt := na
+    asiaLowRaidAt := na
+
+if barstate.isconfirmed and hr < 7
+    asiaH := na(asiaH) ? high : math.max(asiaH, high)
+    asiaL := na(asiaL) ? low : math.min(asiaL, low)
+
+if barstate.isconfirmed and hr >= 7
+    asiaDone := true
+
+bool asiaLowRaid = asiaDone and not na(asiaL) and low < asiaL and close > asiaL and hr < 12
+bool asiaHighRaid = asiaDone and not na(asiaH) and high > asiaH and close < asiaH and hr < 12
+
+if barstate.isconfirmed and asiaHighRaid
+    asiaHighRaidAt := bar_index
+if barstate.isconfirmed and asiaLowRaid
+    asiaLowRaidAt := bar_index
+
+if not na(volume) and volume > 0
+    pv += hlc3 * volume
+    vv += volume
+
+float dayVWAP = vv > 0 ? pv / vv : na
+bool vwapL = not na(dayVWAP) and close > dayVWAP
+bool vwapS = not na(dayVWAP) and close < dayVWAP
+
+// Prior completed daily candle values; [1] with lookahead_on avoids using the developing daily candle.
+float pdh = request.security(syminfo.tickerid, "D", high[1], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_on)
+float pdl = request.security(syminfo.tickerid, "D", low[1], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_on)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// LIQUIDITY POOLS — CLUSTERING, ROLLING TAP REFRESH, STABLE POOL IDS
+// 2 taps = New Valid EQH/EQL; 3+ taps = Old Valid EQH/EQL.
+// A single pivot can only be context-valid near PDH/PDL or a round number; it is
+// labelled as context, never mislabelled as an equal-high/equal-low cluster.
+// ─────────────────────────────────────────────────────────────────────────────
+float ph = ta.pivothigh(high, piv, piv)
+float pl = ta.pivotlow(low, piv, piv)
+
+var float hiPool = na
+var float loPool = na
+var float hiAnchor = na
+var float loAnchor = na
+var float hiATR = na
+var float loATR = na
+var float swHi = na
+var float swLo = na
+var int hiTaps = 0
+var int loTaps = 0
+var int hiStart = na
+var int loStart = na
+var int hiLast = na
+var int loLast = na
+var int hiId = 0
+var int loId = 0
+
+// Expire a pool by its last actual pivot bar, not by its moving left edge.
+if barstate.isconfirmed and not na(hiLast) and bar_index - hiLast > life
+    hiPool := na
+    hiAnchor := na
+    hiATR := na
+    hiTaps := 0
+    hiStart := na
+    hiLast := na
+
+if barstate.isconfirmed and not na(loLast) and bar_index - loLast > life
+    loPool := na
+    loAnchor := na
+    loATR := na
+    loTaps := 0
+    loStart := na
+    loLast := na
+
+// Build/refresh the candidate EQH cluster when a new confirmed pivot high appears.
+if barstate.isconfirmed and not na(ph) and not na(atr[piv])
+    int pbarH = bar_index - piv
+    int scanH = math.max(0, math.min(life - piv, bar_index))
+    int candidateCountH = 0
+    int candidateFirstH = pbarH
+    int candidateLastH = pbarH
+    float candidateTotalH = 0.0
+    float pivotAtrH = atr[piv]
+
+    for i = 0 to scanH
+        float qH = ph[i]
+        if not na(qH) and math.abs(qH - ph) <= pivotAtrH * eqTol
+            candidateCountH += 1
+            candidateTotalH += qH
+            candidateFirstH := math.min(candidateFirstH, bar_index - i - piv)
+            candidateLastH := math.max(candidateLastH, bar_index - i - piv)
+
+    bool activeH = not na(hiPool) and not na(hiLast)
+    bool sameClusterH = activeH and not na(hiAnchor) and pbarH - hiLast <= life and math.abs(hiAnchor - ph) <= pivotAtrH * eqTol
+    bool strongerClusterH = activeH and candidateCountH >= 2 and candidateCountH > hiTaps
+    bool replaceClusterH = not activeH or sameClusterH or strongerClusterH
+
+    if candidateCountH > 0 and replaceClusterH
+        if not sameClusterH
+            hiId += 1
+        hiPool := candidateTotalH / candidateCountH
+        hiAnchor := candidateTotalH / candidateCountH
+        hiATR := pivotAtrH
+        hiTaps := candidateCountH
+        hiStart := candidateFirstH
+        hiLast := candidateLastH
+
+// Build/refresh the candidate EQL cluster when a new confirmed pivot low appears.
+if barstate.isconfirmed and not na(pl) and not na(atr[piv])
+    int pbarL = bar_index - piv
+    int scanL = math.max(0, math.min(life - piv, bar_index))
+    int candidateCountL = 0
+    int candidateFirstL = pbarL
+    int candidateLastL = pbarL
+    float candidateTotalL = 0.0
+    float pivotAtrL = atr[piv]
+
+    for i = 0 to scanL
+        float qL = pl[i]
+        if not na(qL) and math.abs(qL - pl) <= pivotAtrL * eqTol
+            candidateCountL += 1
+            candidateTotalL += qL
+            candidateFirstL := math.min(candidateFirstL, bar_index - i - piv)
+            candidateLastL := math.max(candidateLastL, bar_index - i - piv)
+
+    bool activeL = not na(loPool) and not na(loLast)
+    bool sameClusterL = activeL and not na(loAnchor) and pbarL - loLast <= life and math.abs(loAnchor - pl) <= pivotAtrL * eqTol
+    bool strongerClusterL = activeL and candidateCountL >= 2 and candidateCountL > loTaps
+    bool replaceClusterL = not activeL or sameClusterL or strongerClusterL
+
+    if candidateCountL > 0 and replaceClusterL
+        if not sameClusterL
+            loId += 1
+        loPool := candidateTotalL / candidateCountL
+        loAnchor := candidateTotalL / candidateCountL
+        loATR := pivotAtrL
+        loTaps := candidateCountL
+        loStart := candidateFirstL
+        loLast := candidateLastL
+
+// Recalculate tap counts on every confirmed bar so taps roll off as the scan window moves.
+// hiId/loId remain stable during this refresh, so pending setups are not cancelled merely
+// because the oldest pivot leaves the rolling window and the displayed left edge moves.
+if barstate.isconfirmed and not na(hiPool) and not na(hiATR)
+    int refreshCountH = 0
+    int refreshFirstH = bar_index
+    int refreshLastH = na
+    float refreshTotalH = 0.0
+    int refreshSpanH = math.max(0, math.min(life - piv, bar_index))
+
+    for i = 0 to refreshSpanH
+        float qH = ph[i]
+        if not na(qH) and not na(hiAnchor) and math.abs(qH - hiAnchor) <= hiATR * eqTol
+            refreshCountH += 1
+            refreshTotalH += qH
+            refreshFirstH := math.min(refreshFirstH, bar_index - i - piv)
+            refreshLastH := na(refreshLastH) ? bar_index - i - piv : math.max(refreshLastH, bar_index - i - piv)
+
+    if refreshCountH > 0
+        hiPool := refreshTotalH / refreshCountH
+        hiTaps := refreshCountH
+        hiStart := refreshFirstH
+        hiLast := refreshLastH
+    else
+        hiPool := na
+        hiAnchor := na
+        hiATR := na
+        hiTaps := 0
+        hiStart := na
+        hiLast := na
+
+if barstate.isconfirmed and not na(loPool) and not na(loATR)
+    int refreshCountL = 0
+    int refreshFirstL = bar_index
+    int refreshLastL = na
+    float refreshTotalL = 0.0
+    int refreshSpanL = math.max(0, math.min(life - piv, bar_index))
+
+    for i = 0 to refreshSpanL
+        float qL = pl[i]
+        if not na(qL) and not na(loAnchor) and math.abs(qL - loAnchor) <= loATR * eqTol
+            refreshCountL += 1
+            refreshTotalL += qL
+            refreshFirstL := math.min(refreshFirstL, bar_index - i - piv)
+            refreshLastL := na(refreshLastL) ? bar_index - i - piv : math.max(refreshLastL, bar_index - i - piv)
+
+    if refreshCountL > 0
+        loPool := refreshTotalL / refreshCountL
+        loTaps := refreshCountL
+        loStart := refreshFirstL
+        loLast := refreshLastL
+    else
+        loPool := na
+        loAnchor := na
+        loATR := na
+        loTaps := 0
+        loStart := na
+        loLast := na
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PROJECTED KHR / KBL ZONES AND POOL VALIDATION
+// ─────────────────────────────────────────────────────────────────────────────
+var box khr = na
+var box kbl = na
+
+float khrB = not na(hiPool) and not na(hiATR) ? hiPool + hiATR * zoneOff : na
+float khrT = not na(khrB) ? khrB + hiATR * zoneW : na
+float kblT = not na(loPool) and not na(loATR) ? loPool - loATR * zoneOff : na
+float kblB = not na(kblT) ? kblT - loATR * zoneW : na
+
+bool nearPDH = not na(hiPool) and not na(pdh) and not na(atr) and math.abs(hiPool - pdh) <= atr * 1.5
+bool nearPDL = not na(loPool) and not na(pdl) and not na(atr) and math.abs(loPool - pdl) <= atr * 1.5
+float rHi = not na(hiPool) ? math.round(hiPool / roundStep) * roundStep : na
+float rLo = not na(loPool) ? math.round(loPool / roundStep) * roundStep : na
+bool nearRoundH = not na(hiPool) and not na(rHi) and not na(atr) and math.abs(hiPool - rHi) <= atr
+bool nearRoundL = not na(loPool) and not na(rLo) and not na(atr) and math.abs(loPool - rLo) <= atr
+
+bool clusterH = not na(hiPool) and hiTaps >= 2
+bool clusterL = not na(loPool) and loTaps >= 2
+bool contextH = not na(hiPool) and hiTaps == 1 and (nearPDH or nearRoundH)
+bool contextL = not na(loPool) and loTaps == 1 and (nearPDL or nearRoundL)
+bool validH = clusterH or contextH
+bool validL = clusterL or contextL
+bool newH = clusterH and hiTaps == 2
+bool newL = clusterL and loTaps == 2
+bool oldH = clusterH and hiTaps >= 3
+bool oldL = clusterL and loTaps >= 3
+int poolScoreH = oldH ? 10 : newH ? 8 : contextH ? 5 : 0
+int poolScoreL = oldL ? 10 : newL ? 8 : contextL ? 5 : 0
+
+// Invalidate only after a confirmed close beyond the full projected zone or expiry.
+if barstate.isconfirmed and not na(khrT) and close > khrT
+    hiPool := na
+    hiAnchor := na
+    hiATR := na
+    hiTaps := 0
+    hiStart := na
+    hiLast := na
+    if not na(khr)
+        box.delete(khr)
+        khr := na
+
+if barstate.isconfirmed and not na(kblB) and close < kblB
+    loPool := na
+    loAnchor := na
+    loATR := na
+    loTaps := 0
+    loStart := na
+    loLast := na
+    if not na(kbl)
+        box.delete(kbl)
+        kbl := na
+
+// Re-evaluate pool flags after any invalidation.
+clusterH := not na(hiPool) and hiTaps >= 2
+clusterL := not na(loPool) and loTaps >= 2
+contextH := not na(hiPool) and hiTaps == 1 and (nearPDH or nearRoundH)
+contextL := not na(loPool) and loTaps == 1 and (nearPDL or nearRoundL)
+validH := clusterH or contextH
+validL := clusterL or contextL
+newH := clusterH and hiTaps == 2
+newL := clusterL and loTaps == 2
+oldH := clusterH and hiTaps >= 3
+oldL := clusterL and loTaps >= 3
+poolScoreH := oldH ? 10 : newH ? 8 : contextH ? 5 : 0
+poolScoreL := oldL ? 10 : newL ? 8 : contextL ? 5 : 0
+
+if showZones and validH and not na(khrT) and not na(khrB)
+    string khrText = oldH ? "KHR • EQLH OLD VALID • " + str.tostring(hiTaps) : newH ? "KHR • EQLH NEW VALID • 2" : "KHR • PDH / ROUND CONTEXT"
+    if na(khr)
+        khr := box.new(math.max(nz(hiStart, bar_index), bar_index - 9999), khrT, bar_index + 1, khrB, xloc=xloc.bar_index, extend=extend.right, border_color=color.red, bgcolor=color.new(color.red, 86), text=khrText, text_color=color.white, text_size=size.tiny)
+    else
+        box.set_lefttop(khr, math.max(nz(hiStart, bar_index), bar_index - 9999), khrT)
+        box.set_rightbottom(khr, bar_index + 1, khrB)
+        box.set_text(khr, khrText)
+else if not na(khr)
+    box.delete(khr)
+    khr := na
+
+if showZones and validL and not na(kblT) and not na(kblB)
+    string kblText = oldL ? "KBL • EQLL OLD VALID • " + str.tostring(loTaps) : newL ? "KBL • EQLL NEW VALID • 2" : "KBL • PDL / ROUND CONTEXT"
+    if na(kbl)
+        kbl := box.new(math.max(nz(loStart, bar_index), bar_index - 9999), kblT, bar_index + 1, kblB, xloc=xloc.bar_index, extend=extend.right, border_color=color.blue, bgcolor=color.new(color.blue, 86), text=kblText, text_color=color.white, text_size=size.tiny)
+    else
+        box.set_lefttop(kbl, math.max(nz(loStart, bar_index), bar_index - 9999), kblT)
+        box.set_rightbottom(kbl, bar_index + 1, kblB)
+        box.set_text(kbl, kblText)
+else if not na(kbl)
+    box.delete(kbl)
+    kbl := na
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SWING BOS / CHOCH
+// Test the previously active swing before publishing a newly confirmed pivot.
+// ─────────────────────────────────────────────────────────────────────────────
+var int structBias = 0
+bool brkUp = not na(swHi) and close > swHi and close[1] <= swHi
+bool brkDn = not na(swLo) and close < swLo and close[1] >= swLo
+bool chochUp = brkUp and structBias == -1
+bool chochDn = brkDn and structBias == 1
+bool bosUp = brkUp and structBias != -1
+bool bosDn = brkDn and structBias != 1
+
+if barstate.isconfirmed and brkUp
+    structBias := 1
+if barstate.isconfirmed and brkDn
+    structBias := -1
+if barstate.isconfirmed and not na(ph)
+    swHi := ph
+if barstate.isconfirmed and not na(pl)
+    swLo := pl
+
+if showStruct and barstate.isconfirmed and (bosUp or chochUp)
+    label.new(bar_index, high, chochUp ? "CHOCH ↑" : "BOS ↑", style=label.style_label_down, color=color.blue, textcolor=color.white, size=size.tiny)
+if showStruct and barstate.isconfirmed and (bosDn or chochDn)
+    label.new(bar_index, low, chochDn ? "CHOCH ↓" : "BOS ↓", style=label.style_label_up, color=color.red, textcolor=color.white, size=size.tiny)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// LATEST UNFILLED BULLISH / BEARISH FVG
+// Default invalidation is a confirmed wick touch of the far boundary (full fill).
+// Partial mitigation does not invalidate the FVG. The input can switch to close-through.
+// ─────────────────────────────────────────────────────────────────────────────
+bool bullGap = bar_index >= 2 and not na(atr) and low > high[2] and close > open and low - high[2] >= atr * minGap
+bool bearGap = bar_index >= 2 and not na(atr) and high < low[2] and close < open and low[2] - high >= atr * minGap
+
+var box bullBox = na
+var box bearBox = na
+var float bullTop = na
+var float bullBot = na
+var float bearTop = na
+var float bearBot = na
+var int bullAt = na
+var int bearAt = na
+
+if barstate.isconfirmed and bullGap
+    bullTop := low
+    bullBot := high[2]
+    bullAt := bar_index
+    if not na(bullBox)
+        box.delete(bullBox)
+        bullBox := na
+    if showFVG
+        bullBox := box.new(bar_index - 2, bullTop, bar_index + 1, bullBot, xloc=xloc.bar_index, extend=extend.right, border_color=color.blue, bgcolor=color.new(color.blue, 86), text="BULL FVG", text_color=color.white, text_size=size.tiny)
+
+if barstate.isconfirmed and bearGap
+    bearTop := low[2]
+    bearBot := high
+    bearAt := bar_index
+    if not na(bearBox)
+        box.delete(bearBox)
+        bearBox := na
+    if showFVG
+        bearBox := box.new(bar_index - 2, bearTop, bar_index + 1, bearBot, xloc=xloc.bar_index, extend=extend.right, border_color=color.red, bgcolor=color.new(color.red, 86), text="BEAR FVG", text_color=color.white, text_size=size.tiny)
+
+if not showFVG
+    if not na(bullBox)
+        box.delete(bullBox)
+        bullBox := na
+    if not na(bearBox)
+        box.delete(bearBox)
+        bearBox := na
+
+bool bullFvgFilled = fvgFillMode == "Wick reaches far boundary" ? (not na(bullBot) and low <= bullBot) : (not na(bullBot) and close < bullBot)
+bool bearFvgFilled = fvgFillMode == "Wick reaches far boundary" ? (not na(bearTop) and high >= bearTop) : (not na(bearTop) and close > bearTop)
+bool bullFvgExpired = not na(bullAt) and bar_index - bullAt > fvgLife
+bool bearFvgExpired = not na(bearAt) and bar_index - bearAt > fvgLife
+
+if barstate.isconfirmed and (bullFvgExpired or bullFvgFilled)
+    bullAt := na
+    bullTop := na
+    bullBot := na
+    if not na(bullBox)
+        box.delete(bullBox)
+        bullBox := na
+
+if barstate.isconfirmed and (bearFvgExpired or bearFvgFilled)
+    bearAt := na
+    bearTop := na
+    bearBot := na
+    if not na(bearBox)
+        box.delete(bearBox)
+        bearBox := na
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ORDERED SETUP STATE: SWEEP → REJECTION → LATER BOS/CHOCH → LATER FRESH FVG
+// Each side snapshots a recent same-day Asia raid and keeps it through the setup.
+// A raid can also be captured if it occurs while that side's setup is pending.
+// ─────────────────────────────────────────────────────────────────────────────
+float body = math.abs(close - open)
+float upW = high - math.max(open, close)
+float dnW = math.min(open, close) - low
+bool rejS = body > syminfo.mintick and upW >= body * wickRatio and close < open
+bool rejL = body > syminfo.mintick and dnW >= body * wickRatio and close > open
+bool sweepS = validH and not na(khrB) and high >= khrB and close < hiPool
+bool sweepL = validL and not na(kblT) and low <= kblT and close > loPool
+
+var bool pendS = false
+var bool pendL = false
+var bool rejSeenS = false
+var bool rejSeenL = false
+var bool bosSeenS = false
+var bool bosSeenL = false
+var bool fvgSeenS = false
+var bool fvgSeenL = false
+var bool asiaRaidSeenS = false
+var bool asiaRaidSeenL = false
+var int sweepAtS = na
+var int sweepAtL = na
+var int rejAtS = na
+var int rejAtL = na
+var int bosAtS = na
+var int bosAtL = na
+var int poolKeyS = na
+var int poolKeyL = na
+var int firedS = na
+var int firedL = na
+var float sweepExtS = na
+var float sweepExtL = na
+
+if barstate.isconfirmed and sweepS and (na(firedS) or firedS != hiId) and (not pendS or poolKeyS != hiId)
+    pendS := true
+    rejSeenS := rejS
+    rejAtS := rejS ? bar_index : na
+    bosSeenS := false
+    bosAtS := na
+    fvgSeenS := false
+    sweepAtS := bar_index
+    poolKeyS := hiId
+    sweepExtS := high
+    asiaRaidSeenS := not na(asiaHighRaidAt) and bar_index - asiaHighRaidAt <= waitBars
+
+if barstate.isconfirmed and sweepL and (na(firedL) or firedL != loId) and (not pendL or poolKeyL != loId)
+    pendL := true
+    rejSeenL := rejL
+    rejAtL := rejL ? bar_index : na
+    bosSeenL := false
+    bosAtL := na
+    fvgSeenL := false
+    sweepAtL := bar_index
+    poolKeyL := loId
+    sweepExtL := low
+    asiaRaidSeenL := not na(asiaLowRaidAt) and bar_index - asiaLowRaidAt <= waitBars
+
+if barstate.isconfirmed and pendS
+    if not validH or hiId != poolKeyS or na(sweepAtS) or bar_index - sweepAtS > waitBars
+        pendS := false
+        rejSeenS := false
+        rejAtS := na
+        bosSeenS := false
+        bosAtS := na
+        fvgSeenS := false
+        asiaRaidSeenS := false
+        sweepAtS := na
+        sweepExtS := na
+        poolKeyS := na
+    else
+        asiaRaidSeenS := asiaRaidSeenS or asiaHighRaid
+        sweepExtS := math.max(nz(sweepExtS, high), high)
+        if bar_index > sweepAtS and not rejSeenS and rejS and high >= hiPool - atr * 0.25
+            rejSeenS := true
+            rejAtS := bar_index
+        if rejSeenS and not bosSeenS and not na(rejAtS) and bar_index > rejAtS and brkDn
+            bosSeenS := true
+            bosAtS := bar_index
+        if bosSeenS and not fvgSeenS and not na(bosAtS) and bar_index > bosAtS and bearGap
+            fvgSeenS := true
+
+if barstate.isconfirmed and pendL
+    if not validL or loId != poolKeyL or na(sweepAtL) or bar_index - sweepAtL > waitBars
+        pendL := false
+        rejSeenL := false
+        rejAtL := na
+        bosSeenL := false
+        bosAtL := na
+        fvgSeenL := false
+        asiaRaidSeenL := false
+        sweepAtL := na
+        sweepExtL := na
+        poolKeyL := na
+    else
+        asiaRaidSeenL := asiaRaidSeenL or asiaLowRaid
+        sweepExtL := math.min(nz(sweepExtL, low), low)
+        if bar_index > sweepAtL and not rejSeenL and rejL and low <= loPool + atr * 0.25
+            rejSeenL := true
+            rejAtL := bar_index
+        if rejSeenL and not bosSeenL and not na(rejAtL) and bar_index > rejAtL and brkUp
+            bosSeenL := true
+            bosAtL := bar_index
+        if bosSeenL and not fvgSeenL and not na(bosAtL) and bar_index > bosAtL and bullGap
+            fvgSeenL := true
+
+// ─────────────────────────────────────────────────────────────────────────────
+// MANUAL NEWS / DXY FILTERS
+// No live economic calendar or live DXY feed is connected.
+// ─────────────────────────────────────────────────────────────────────────────
+bool newsBlock = newsOn and news != "OFF" and newsEnd > newsStart and time < newsEnd and time_close > newsStart
+bool dxyLong = dxy == "UP - Block LONG"
+bool dxyShort = dxy == "DOWN - Block SHORT"
+
+if barstate.isconfirmed and newsBlock
+    pendS := false
+    pendL := false
+    rejSeenS := false
+    rejSeenL := false
+    rejAtS := na
+    rejAtL := na
+    bosSeenS := false
+    bosSeenL := false
+    bosAtS := na
+    bosAtL := na
+    fvgSeenS := false
+    fvgSeenL := false
+    asiaRaidSeenS := false
+    asiaRaidSeenL := false
+    sweepAtS := na
+    sweepAtL := na
+    sweepExtS := na
+    sweepExtL := na
+    poolKeyS := na
+    poolKeyL := na
+
+bool freshBear = not na(bearAt) and not na(bosAtS) and bearAt > bosAtS and bar_index - bearAt <= fvgLife
+bool freshBull = not na(bullAt) and not na(bosAtL) and bullAt > bosAtL and bar_index - bullAt <= fvgLife
+float bearGapSize = not na(bearTop) and not na(bearBot) ? bearTop - bearBot : 0.0
+float bullGapSize = not na(bullTop) and not na(bullBot) ? bullTop - bullBot : 0.0
+bool dispS = close < open and body >= atr * 0.5
+bool dispL = close > open and body >= atr * 0.5
+
+// ─────────────────────────────────────────────────────────────────────────────
+// TWO SEPARATE ENGINES — TREND FOLLOWING + STRICT COUNTERTREND
+// Trend engine requires EMA alignment. Countertrend requires the opposite EMA
+// alignment, stronger pool/recent raid context, location, displacement and FVG.
+// ─────────────────────────────────────────────────────────────────────────────
+int scoreTrendS = (bear ? 15 : 0) + poolScoreH + (premium ? 10 : 0) + (vwapS ? 10 : 0) + (volStrong ? 10 : 0) + (asiaRaidSeenS ? 10 : 0) + (dispS ? 10 : 0) + (sessionOK ? 5 : 0) + ((nearPDH or nearRoundH) ? 10 : 0) + (freshBear ? (bearGapSize >= atr * 0.15 ? 10 : 5) : 0)
+int scoreTrendL = (bull ? 15 : 0) + poolScoreL + (discount ? 10 : 0) + (vwapL ? 10 : 0) + (volStrong ? 10 : 0) + (asiaRaidSeenL ? 10 : 0) + (dispL ? 10 : 0) + (sessionOK ? 5 : 0) + ((nearPDL or nearRoundL) ? 10 : 0) + (freshBull ? (bullGapSize >= atr * 0.15 ? 10 : 5) : 0)
+
+bool ctContextS = useCountertrend and bull and validH and (oldH or asiaRaidSeenS)
+bool ctContextL = useCountertrend and bear and validL and (oldL or asiaRaidSeenL)
+int scoreCTS = (bull ? 15 : 0) + poolScoreH + (premium ? 10 : 0) + (vwapS ? 10 : 0) + (volStrong ? 10 : 0) + (asiaRaidSeenS ? 10 : 0) + (dispS ? 10 : 0) + (sessionOK ? 5 : 0) + ((nearPDH or nearRoundH) ? 10 : 0) + (freshBear ? (bearGapSize >= atr * 0.15 ? 10 : 5) : 0)
+int scoreCTL = (bear ? 15 : 0) + poolScoreL + (discount ? 10 : 0) + (vwapL ? 10 : 0) + (volStrong ? 10 : 0) + (asiaRaidSeenL ? 10 : 0) + (dispL ? 10 : 0) + (sessionOK ? 5 : 0) + ((nearPDL or nearRoundL) ? 10 : 0) + (freshBull ? (bullGapSize >= atr * 0.15 ? 10 : 5) : 0)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// RISK — SWEEP EXTREME + ATR BUFFER; NEAREST OF LIQUIDITY TARGET / RR FALLBACK
+// ─────────────────────────────────────────────────────────────────────────────
+float entry = close
+float slS = not na(sweepExtS) ? sweepExtS + atr * slBuf : na
+float slL = not na(sweepExtL) ? sweepExtL - atr * slBuf : na
+float riskS = not na(slS) ? slS - entry : na
+float riskL = not na(slL) ? entry - slL : na
+float fbS = not na(riskS) ? entry - riskS * targetRR : na
+float fbL = not na(riskL) ? entry + riskL * targetRR : na
+float liqS = validL and not na(loPool) and loPool + atr * 0.05 < entry ? loPool + atr * 0.05 : fbS
+float liqL = validH and not na(hiPool) and hiPool - atr * 0.05 > entry ? hiPool - atr * 0.05 : fbL
+float tpS = not na(liqS) and not na(fbS) ? math.max(liqS, fbS) : na
+float tpL = not na(liqL) and not na(fbL) ? math.min(liqL, fbL) : na
+float rrS = not na(riskS) and riskS > syminfo.mintick and not na(tpS) ? (entry - tpS) / riskS : na
+float rrL = not na(riskL) and riskL > syminfo.mintick and not na(tpL) ? (tpL - entry) / riskL : na
+bool riskOKS = not na(riskS) and riskS > syminfo.mintick and (maxStop <= 0 or riskS <= maxStop) and not na(rrS) and rrS >= minRR
+bool riskOKL = not na(riskL) and riskL > syminfo.mintick and (maxStop <= 0 or riskL <= maxStop) and not na(rrL) and rrL >= minRR
+
+bool commonGate = chartOK and sessionOK and not newsBlock
+bool shortTrendReady = barstate.isconfirmed and commonGate and pendS and rejSeenS and bosSeenS and fvgSeenS and freshBear and bear and volOK and not dxyShort and scoreTrendS >= minScore and riskOKS
+bool longTrendReady = barstate.isconfirmed and commonGate and pendL and rejSeenL and bosSeenL and fvgSeenL and freshBull and bull and volOK and not dxyLong and scoreTrendL >= minScore and riskOKL
+bool shortCTReady = false
+bool longCTReady = false
+
+// A recent Asia raid may substitute for an old 3-tap pool only when a valid pool
+// is also present and every other countertrend requirement passes.
+shortCTReady := barstate.isconfirmed and commonGate and pendS and rejSeenS and bosSeenS and fvgSeenS and freshBear and ctContextS and premium and dispS and ctVolOK and not dxyShort and scoreCTS >= ctMinScore and riskOKS
+longCTReady := barstate.isconfirmed and commonGate and pendL and rejSeenL and bosSeenL and fvgSeenL and freshBull and ctContextL and discount and dispL and ctVolOK and not dxyLong and scoreCTL >= ctMinScore and riskOKL
+
+bool shortReady = shortTrendReady or shortCTReady
+bool longReady = longTrendReady or longCTReady
+int chosenScoreS = shortCTReady ? scoreCTS : scoreTrendS
+int chosenScoreL = longCTReady ? scoreCTL : scoreTrendL
+bool shortSignal = shortReady and (not longReady or chosenScoreS > chosenScoreL)
+bool longSignal = longReady and (not shortReady or chosenScoreL > chosenScoreS)
+bool shortCTSignal = shortSignal and shortCTReady
+bool longCTSignal = longSignal and longCTReady
+bool shortTrendSignal = shortSignal and shortTrendReady
+bool longTrendSignal = longSignal and longTrendReady
+
+// ─────────────────────────────────────────────────────────────────────────────
+// LAST SIGNAL / RISK DRAWINGS
+// ─────────────────────────────────────────────────────────────────────────────
+var string lastSide = "NONE"
+var int lastAt = na
+var float lastE = na
+var float lastSL = na
+var float lastTP = na
+var float lastRR = na
+var label sigLabel = na
+var line eLine = na
+var line sLine = na
+var line tLine = na
+
+if shortSignal or longSignal
+    bool isLong = longSignal
+    bool isCT = isLong ? longCTSignal : shortCTSignal
+    lastSide := isLong ? (isCT ? "LONG CT" : "LONG TREND") : (isCT ? "SHORT CT" : "SHORT TREND")
+    lastAt := bar_index
+    lastE := entry
+    lastSL := isLong ? slL : slS
+    lastTP := isLong ? tpL : tpS
+    lastRR := isLong ? rrL : rrS
+
+    if isLong
+        firedL := poolKeyL
+    else
+        firedS := poolKeyS
+
+    pendS := false
+    pendL := false
+    rejSeenS := false
+    rejSeenL := false
+    rejAtS := na
+    rejAtL := na
+    bosSeenS := false
+    bosSeenL := false
+    bosAtS := na
+    bosAtL := na
+    fvgSeenS := false
+    fvgSeenL := false
+    asiaRaidSeenS := false
+    asiaRaidSeenL := false
+    sweepAtS := na
+    sweepAtL := na
+    sweepExtS := na
+    sweepExtL := na
+    poolKeyS := na
+    poolKeyL := na
+
+    if not na(sigLabel)
+        label.delete(sigLabel)
+    if not na(eLine)
+        line.delete(eLine)
+    if not na(sLine)
+        line.delete(sLine)
+    if not na(tLine)
+        line.delete(tLine)
+
+    int sigScore = isLong ? (isCT ? scoreCTL : scoreTrendL) : (isCT ? scoreCTS : scoreTrendS)
+    string riskLabelText = showRisk ? "\nE " + str.tostring(lastE, format.mintick) + " | SL " + str.tostring(lastSL, format.mintick) + " | TP " + str.tostring(lastTP, format.mintick) + "\nRR " + str.tostring(lastRR, "#.##") : ""
+    sigLabel := label.new(bar_index, isLong ? low - atr * 0.5 : high + atr * 0.5, "AKX " + lastSide + " • " + str.tostring(sigScore) + "/100" + riskLabelText, style=isLong ? label.style_label_up : label.style_label_down, color=isLong ? color.blue : color.red, textcolor=color.white)
+
+    if showRisk
+        eLine := line.new(bar_index, lastE, bar_index + 20, lastE, color=color.yellow, style=line.style_dashed)
+        sLine := line.new(bar_index, lastSL, bar_index + 20, lastSL, color=color.red)
+        tLine := line.new(bar_index, lastTP, bar_index + 20, lastTP, color=color.lime)
+
+if not showRisk
+    if not na(eLine)
+        line.delete(eLine)
+        eLine := na
+    if not na(sLine)
+        line.delete(sLine)
+        sLine := na
+    if not na(tLine)
+        line.delete(tLine)
+        tLine := na
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PLOTS / ALERTS
+// ─────────────────────────────────────────────────────────────────────────────
+plot(showEMA ? e25 : na, "EMA 25", color=color.aqua)
+plot(showEMA ? e50 : na, "EMA 50", color=color.orange)
+plot(showPool and validH ? hiPool : na, "EQLH / BSL", color=color.red, style=plot.style_linebr)
+plot(showPool and validL ? loPool : na, "EQLL / SSL", color=color.blue, style=plot.style_linebr)
+
+alertcondition(longSignal, "AKX GOLD M15 LONG", "AKX GOLD v9.5.6 confirmed LONG. Verify spread, news and risk.")
+alertcondition(shortSignal, "AKX GOLD M15 SHORT", "AKX GOLD v9.5.6 confirmed SHORT. Verify spread, news and risk.")
+alertcondition(longCTSignal, "AKX GOLD M15 COUNTERTREND LONG", "AKX GOLD v9.5.6 countertrend LONG. Strict reversal conditions met; verify spread and risk.")
+alertcondition(shortCTSignal, "AKX GOLD M15 COUNTERTREND SHORT", "AKX GOLD v9.5.6 countertrend SHORT. Strict reversal conditions met; verify spread and risk.")
+
+// ─────────────────────────────────────────────────────────────────────────────
+// COMPACT DASHBOARD
+// ─────────────────────────────────────────────────────────────────────────────
+var table dash = table.new(position.top_right, 2, 8, border_width=1)
+
+if barstate.islast
+    if showDash
+        string trendText = bull ? "BULL" : bear ? "BEAR" : "NEUTRAL"
+        string chartStatus = not gold ? "WRONG SYMBOL" : not timeframe.isminutes or timeframe.multiplier != 15 ? "SET M15" : "XAUUSD M15 OK"
+        string poolsText = (validH ? (oldH ? "EQLH OLD" : newH ? "EQLH NEW" : "KHR CONTEXT") : "NO KHR") + " | " + (validL ? (oldL ? "EQLL OLD" : newL ? "EQLL NEW" : "KBL CONTEXT") : "NO KBL")
+        string stateText = longCTSignal ? "LONG COUNTERTREND" : shortCTSignal ? "SHORT COUNTERTREND" : longTrendSignal ? "LONG TREND" : shortTrendSignal ? "SHORT TREND" : pendL ? "LONG WAIT BOS/FVG" : pendS ? "SHORT WAIT BOS/FVG" : newsBlock ? "NEWS BLOCK" : "WAIT — NO SETUP"
+        string lastText = lastSide == "NONE" ? "NONE" : "LAST " + lastSide + " • " + str.tostring(bar_index - lastAt) + " bars ago"
+        string scoresText = "L T/CT " + str.tostring(scoreTrendL) + "/" + str.tostring(scoreCTL) + " | S T/CT " + str.tostring(scoreTrendS) + "/" + str.tostring(scoreCTS)
+
+        table.cell(dash, 0, 0, "AKX GOLD 9.5.6", text_color=color.white, bgcolor=color.black)
+        table.cell(dash, 1, 0, chartStatus, text_color=chartOK ? color.lime : color.orange, bgcolor=color.black)
+        table.cell(dash, 0, 1, "TREND / STRUCT", text_color=color.white)
+        table.cell(dash, 1, 1, trendText + " / " + (structBias == 1 ? "BOS UP" : structBias == -1 ? "BOS DOWN" : "NEUTRAL"), text_color=color.white)
+        table.cell(dash, 0, 2, "LIQUIDITY", text_color=color.white)
+        table.cell(dash, 1, 2, poolsText, text_color=color.aqua)
+        table.cell(dash, 0, 3, "SCORES L/S", text_color=color.white)
+        table.cell(dash, 1, 3, scoresText, text_color=color.white)
+        table.cell(dash, 0, 4, "LIVE STATE", text_color=color.white)
+        table.cell(dash, 1, 4, stateText, text_color=longSignal ? color.aqua : shortSignal ? color.red : color.orange)
+        table.cell(dash, 0, 5, "FILTERS", text_color=color.white)
+        table.cell(dash, 1, 5, (newsBlock ? "NEWS BLOCK" : "NEWS CLEAR") + " | DXY " + dxy, text_color=color.white)
+        table.cell(dash, 0, 6, "ENGINES", text_color=color.white)
+        table.cell(dash, 1, 6, "TREND ON | CT " + (useCountertrend ? "ON" : "OFF") + " | CT VOL " + (ctRequireVol ? "REQ" : "OPT"), text_color=color.white)
+        table.cell(dash, 0, 7, "LAST SIGNAL", text_color=color.white)
+        table.cell(dash, 1, 7, lastText, text_color=color.white)
+    else
+        table.clear(dash, 0, 0, 1, 7)
+
+bgcolor(newsBlock ? color.new(color.orange, 88) : na, title="Manual news block")
